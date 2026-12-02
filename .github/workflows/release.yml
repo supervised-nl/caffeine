@@ -1,0 +1,34 @@
+# Push a tag like v2.1 and this builds Caffeine, signs the update
+# and publishes a GitHub release with the DMG and the update zip.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and pack
+        env:
+          CAFFEINE_VERSION: ${{ github.ref_name }}
+          CAFFEINE_SIGNING_KEY: ${{ secrets.CAFFEINE_SIGNING_KEY }}
+        run: |
+          test -n "$CAFFEINE_SIGNING_KEY" || { echo "Secret CAFFEINE_SIGNING_KEY ontbreekt"; exit 1; }
+          ./release.sh
+          test -f dist/*.zip.sig
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/Caffeine-* \
+            --title "Caffeine ${GITHUB_REF_NAME#v}" \
+            --notes-from-tag \
+            --latest

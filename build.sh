@@ -1,17 +1,22 @@
 #!/bin/bash
-# Builds Caffeine.app from Sources/main.swift — no Xcode required.
+# Builds Caffeine.app from Sources/*.swift. No Xcode required.
 set -euo pipefail
 
 APP_NAME="Caffeine"
 DIR="$(cd "$(dirname "$0")" && pwd)"
-APP="$DIR/$APP_NAME.app"
+OUT="$DIR/$APP_NAME.app"
+# Assemble and sign outside iCloud Drive: it keeps adding extended attributes,
+# which make codesign fail. The finished app is moved into place at the end.
+STAGE_DIR="$(mktemp -d)"
+APP="$STAGE_DIR/$APP_NAME.app"
 BUNDLE_ID="nl.supervised.caffeine"
-VERSION="2.0"
+# Version = CAFFEINE_VERSION (set by the release workflow from the git tag),
+# otherwise the latest local tag, e.g. v2.1 -> 2.1.
+VERSION="${CAFFEINE_VERSION:-$(git -C "$DIR" describe --tags --abbrev=0 2>/dev/null || echo 0.0)}"
+VERSION="${VERSION#v}"
 
-echo "Building $APP_NAME.app ..."
+echo "Building $APP_NAME.app $VERSION ..."
 
-# Clean previous build
-rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 mkdir -p "$APP/Contents/Resources"
 
@@ -26,12 +31,12 @@ BIN_TMP="$(mktemp -d)"
 for ARCH in arm64 x86_64; do
     swiftc -O -target "$ARCH-apple-macos13.0" \
         -o "$BIN_TMP/$ARCH" \
-        "$DIR/Sources/main.swift"
+        "$DIR"/Sources/*.swift
 done
 lipo -create "$BIN_TMP/arm64" "$BIN_TMP/x86_64" -output "$APP/Contents/MacOS/$APP_NAME"
 rm -rf "$BIN_TMP"
 
-# Info.plist — LSUIElement makes it a menu-bar-only agent (no Dock icon)
+# Info.plist. LSUIElement makes it a menu-bar-only agent (no Dock icon)
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -54,9 +59,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # Ad-hoc code signature so login-item registration and Gatekeeper behave locally
-# (iCloud Drive adds extended attributes that make codesign refuse, so strip them first.)
 xattr -cr "$APP"
 codesign --force --deep --sign - "$APP"
+
+rm -rf "$OUT"
+mv "$APP" "$OUT"
+rmdir "$STAGE_DIR"
+APP="$OUT"
 
 # Make Finder and Launch Services pick up the (new) app icon instead of a cached one.
 touch "$APP"

@@ -1,4 +1,4 @@
-// Caffeine — KISS edition
+// Caffeine, KISS edition
 // A tiny macOS menu bar app that keeps your Mac awake.
 // Left-click the cup to toggle. Right-click (or ctrl-click) for options.
 
@@ -11,9 +11,13 @@ private enum Pref {
     static let keepDisplayOn = "keepDisplayOn"
     static let activateOnLaunch = "activateOnLaunch"
     static let stopOnLowBattery = "stopOnLowBattery"
+    static let promptedVersion = "promptedUpdateVersion" // auto-prompt once per version
+    static let resumeAwake = "resumeAwakeAfterUpdate"     // keep state across an update restart
+    static let resumeUntil = "resumeUntilAfterUpdate"
 }
 
 private let lowBatteryPercent = 20
+private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
 
 final class Caffeine: NSObject, NSApplicationDelegate {
 
@@ -25,6 +29,12 @@ final class Caffeine: NSObject, NSApplicationDelegate {
     private var endDate: Date?      // nil = until switched off
     private var ticker: Timer?      // runs only during a timed session
     private weak var headerItem: NSMenuItem?
+
+    private let updater = Updater(currentVersion: appVersion,
+                                  bundleIdentifier: Bundle.main.bundleIdentifier ?? "nl.supervised.caffeine")
+    private var availableUpdate: Release?
+    private var isUpdating = false
+    private var updateTimer: Timer?
 
     // MARK: - App lifecycle
 
@@ -51,10 +61,24 @@ final class Caffeine: NSObject, NSApplicationDelegate {
 
         watchPowerSource()
 
-        if defaults.bool(forKey: Pref.activateOnLaunch) {
-            activate(minutes: nil)
+        if defaults.bool(forKey: Pref.resumeAwake) {
+            // Just restarted after an update: pick up where we left off.
+            let until = defaults.object(forKey: Pref.resumeUntil) as? Date
+            defaults.removeObject(forKey: Pref.resumeAwake)
+            defaults.removeObject(forKey: Pref.resumeUntil)
+            if let until, until <= Date() { refresh() } else { activate(until: until) }
+        } else if defaults.bool(forKey: Pref.activateOnLaunch) {
+            activate(until: nil)
         } else {
             refresh()
+        }
+
+        // Look for updates shortly after launch, then once a day.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.checkForUpdates(userInitiated: false)
+        }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 60 * 60, repeats: true) { [weak self] _ in
+            self?.checkForUpdates(userInitiated: false)
         }
     }
 
@@ -74,16 +98,16 @@ final class Caffeine: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggle() {
-        isAwake ? deactivate() : activate(minutes: nil)
+        isAwake ? deactivate() : activate(until: nil)
     }
 
     // MARK: - Sleep prevention (IOKit power assertion)
 
-    private func activate(minutes: Int?) {
+    private func activate(until end: Date?) {
         isAwake = true
         applyAssertion()
 
-        endDate = minutes.map { Date().addingTimeInterval(TimeInterval($0 * 60)) }
+        endDate = end
         ticker?.invalidate()
         ticker = nil
         if endDate != nil {
@@ -173,7 +197,7 @@ final class Caffeine: NSObject, NSApplicationDelegate {
         endDate.map { max(0, $0.timeIntervalSinceNow) }
     }
 
-    /// "1:05" — hours and minutes, rounded up so it never shows 0:00 while active.
+    /// "1:05": hours and minutes, rounded up so it never shows 0:00 while active.
     private func clock(_ seconds: TimeInterval) -> String {
         let minutes = Int((seconds / 60).rounded(.up))
         return "\(minutes / 60):" + String(format: "%02d", minutes % 60)
@@ -206,7 +230,7 @@ final class Caffeine: NSObject, NSApplicationDelegate {
         } else {
             button.title = ""
         }
-        button.toolTip = "\(statusTitle) — \(statusDetail)"
+        button.toolTip = "\(statusTitle). \(statusDetail)"
 
         if let header = headerItem { fillHeader(header) }
     }
@@ -216,7 +240,7 @@ final class Caffeine: NSObject, NSApplicationDelegate {
             item.title = statusTitle
             item.subtitle = statusDetail
         } else {
-            item.title = "\(statusTitle) — \(statusDetail)"
+            item.title = "\(statusTitle). \(statusDetail)"
         }
     }
 
@@ -231,6 +255,12 @@ final class Caffeine: NSObject, NSApplicationDelegate {
         fillHeader(header)
         headerItem = header
         menu.addItem(header)
+        if let update = availableUpdate {
+            let title = isUpdating ? "Update wordt geïnstalleerd…" : "Installeer update \(update.version)…"
+            let updateItem = item(title, icon: "arrow.down.circle", action: isUpdating ? nil : #selector(installUpdate))
+            updateItem.isEnabled = !isUpdating
+            menu.addItem(updateItem)
+        }
         menu.addItem(.separator())
 
         menu.addItem(item(isAwake ? "Uitzetten" : "Aanzetten", icon: "power", action: #selector(toggle)))
@@ -257,6 +287,8 @@ final class Caffeine: NSObject, NSApplicationDelegate {
         menu.addItem(login)
 
         menu.addItem(.separator())
+        menu.addItem(item("Zoek naar updates…", icon: "arrow.triangle.2.circlepath",
+                          action: #selector(checkForUpdatesClicked)))
         menu.addItem(item("Over Caffeine", icon: "info.circle", action: #selector(showAbout)))
         menu.addItem(item("Stop Caffeine", icon: "xmark.circle", action: #selector(quit), key: "q"))
 
@@ -296,17 +328,101 @@ final class Caffeine: NSObject, NSApplicationDelegate {
 
     @objc private func activateTimed(_ sender: NSMenuItem) {
         guard let mins = sender.representedObject as? Int else { return }
-        activate(minutes: mins)
+        activate(until: Date().addingTimeInterval(TimeInterval(mins * 60)))
+    }
+
+    // MARK: - Updates
+
+    @objc private func checkForUpdatesClicked() {
+        checkForUpdates(userInitiated: true)
+    }
+
+    private func checkForUpdates(userInitiated: Bool) {
+        guard !isUpdating else { return }
+        Task { @MainActor in
+            do {
+                availableUpdate = try await updater.newerRelease()
+                refresh()
+                if let update = availableUpdate {
+                    // Ask automatically only once per version; the menu item stays either way.
+                    if userInitiated || defaults.string(forKey: Pref.promptedVersion) != update.version {
+                        defaults.set(update.version, forKey: Pref.promptedVersion)
+                        promptForUpdate(update)
+                    }
+                } else if userInitiated {
+                    alert("Je hebt de nieuwste versie", "Caffeine \(appVersion) is de nieuwste versie.")
+                }
+            } catch {
+                if userInitiated {
+                    alert("Kon niet op updates controleren", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func promptForUpdate(_ update: Release) {
+        let answer = alert("Caffeine \(update.version) is beschikbaar",
+                           "Je hebt nu versie \(appVersion). Installeren duurt een paar seconden; "
+                           + "daarna start Caffeine vanzelf opnieuw.",
+                           buttons: ["Installeer en herstart", "Later", "Wat is er nieuw?"])
+        switch answer {
+        case .alertFirstButtonReturn: installUpdate()
+        case .alertThirdButtonReturn: NSWorkspace.shared.open(update.pageURL)
+        default: break
+        }
+    }
+
+    @objc private func installUpdate() {
+        guard let update = availableUpdate, !isUpdating else { return }
+        isUpdating = true
+        refresh()
+        let appURL = Bundle.main.bundleURL
+        Task { @MainActor in
+            do {
+                try await updater.install(update, replacing: appURL)
+                relaunch(appURL)
+            } catch {
+                isUpdating = false
+                refresh()
+                let answer = alert("Update mislukt",
+                                   error.localizedDescription + "\n\nJe kunt de nieuwe versie ook zelf downloaden.",
+                                   buttons: ["Open downloadpagina", "Sluiten"])
+                if answer == .alertFirstButtonReturn { NSWorkspace.shared.open(update.pageURL) }
+            }
+        }
+    }
+
+    /// Remembers whether we were awake, then starts the new app once this process has exited.
+    private func relaunch(_ appURL: URL) {
+        if isAwake {
+            defaults.set(true, forKey: Pref.resumeAwake)
+            defaults.set(endDate, forKey: Pref.resumeUntil)
+        }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", "while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done; open \"$0\"", appURL.path]
+        try? shell.run()
+        NSApp.terminate(nil)
+    }
+
+    @discardableResult
+    private func alert(_ title: String, _ text: String, buttons: [String] = ["OK"]) -> NSApplication.ModalResponse {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        buttons.forEach { alert.addButton(withTitle: $0) }
+        return alert.runModal()
     }
 
     @objc private func showAbout() {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationVersion: version,
+            .applicationVersion: appVersion,
             .version: "",
             .credits: NSAttributedString(
-                string: "Houdt je Mac wakker, met één klik op het kopje.",
+                string: "Klik op het kopje en je Mac blijft wakker.",
                 attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
                              .foregroundColor: NSColor.secondaryLabelColor]),
         ])
@@ -330,11 +446,7 @@ final class Caffeine: NSObject, NSApplicationDelegate {
                 try SMAppService.mainApp.register()
             }
         } catch {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "Kon 'Open bij inloggen' niet wijzigen"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
+            alert("Kon 'Open bij inloggen' niet wijzigen", error.localizedDescription)
         }
     }
 }
