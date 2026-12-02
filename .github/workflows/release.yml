@@ -28,6 +28,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # checkout only has the commit; fetch the annotated tag so its message becomes the notes
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           gh release create "$GITHUB_REF_NAME" dist/Caffeine-* \
             --title "Caffeine ${GITHUB_REF_NAME#v}" \
             --notes-from-tag \
